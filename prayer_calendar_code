@@ -1,0 +1,150 @@
+// ===== CONFIG: EDIT THESE VALUES TO YOUR CORRECT VALUES =====
+
+// Your location
+const CITY = 'Seattle';          // <-- change to your city
+const COUNTRY = 'United States';  // <-- change to your country
+
+// Prayer time calculation method (Aladhan):
+// 2 = ISNA, 3 = MWL, 4 = Umm al-Qura, etc.
+const METHOD = 2;
+
+// Name of the calendar to create/use
+const PRAYER_CALENDAR_NAME = 'Prayer Times';
+
+// How long each event lasts (minutes)
+const EVENT_DURATION_MIN = 5;
+
+// Which prayers to create
+const PRAYERS = ['Fajr', 'Dhuhr', 'Asr', 'Maghrib', 'Isha'];
+
+// How many minutes before the event to remind you
+const REMINDER_MINUTES = 10;
+
+
+// ===== MAIN JOB =====
+
+// Updates prayer events from TODAY through THIS SATURDAY
+function updatePrayerTimes() {
+  const calendar = getOrCreateCalendar_(PRAYER_CALENDAR_NAME);
+
+  const today = stripTime_(new Date());
+
+  // getDay(): 0 = Sunday, 6 = Saturday
+  const dayOfWeek = today.getDay();
+  const daysUntilSaturday = 6 - dayOfWeek;
+
+  // endDate is exclusive → go to the day AFTER Saturday
+  const endDate = new Date(today);
+  endDate.setDate(endDate.getDate() + daysUntilSaturday + 1);
+
+  // 1) Remove existing events in this range to avoid duplicates
+  const existingEvents = calendar.getEvents(today, endDate);
+  existingEvents.forEach(e => e.deleteEvent());
+
+  // 2) Fetch month-by-month from Aladhan and create events
+  let current = new Date(today);
+  while (current < endDate) {
+    const year = current.getFullYear();
+    const month = current.getMonth() + 1; // JS months are 0-based
+    fetchAndCreateForMonth_(calendar, year, month, today, endDate);
+
+    // Move to first day of next month
+    current = new Date(year, month, 1);
+  }
+}
+
+// Run this once to set a daily trigger (e.g., 1 AM) that keeps things updated
+function createDailyTrigger() {
+  ScriptApp.newTrigger('updatePrayerTimes')
+    .timeBased()
+    .everyDays(1)
+    .atHour(1)
+    .create();
+}
+
+
+// ===== HELPERS =====
+
+function getOrCreateCalendar_(name) {
+  const calendars = CalendarApp.getCalendarsByName(name);
+  if (calendars.length > 0) return calendars[0];
+  return CalendarApp.createCalendar(name);
+}
+
+function stripTime_(d) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function getCityCountry_() {
+  return { city: CITY, country: COUNTRY };
+}
+
+function getReminderMinutes_() {
+  return REMINDER_MINUTES;
+}
+
+// Fetch monthly calendar from Aladhan
+function fetchAndCreateForMonth_(calendar, year, month, startLimit, endLimit) {
+  const { city, country } = getCityCountry_();
+
+  const baseUrl = 'https://api.aladhan.com/v1/calendarByCity/';
+  const url =
+    baseUrl +
+    year + '/' + month +
+    '?city=' + encodeURIComponent(city) +
+    '&country=' + encodeURIComponent(country) +
+    '&method=' + METHOD;
+
+  const resp = UrlFetchApp.fetch(url);
+  const json = JSON.parse(resp.getContentText());
+
+  if (json.code !== 200 || !json.data) {
+    throw new Error('Aladhan error: ' + json.status);
+  }
+
+  const days = json.data; // array of days
+
+  days.forEach(day => {
+    const gregDate = day.date.gregorian.date; // "DD-MM-YYYY"
+    const [dd, mm, yyyy] = gregDate.split('-').map(Number);
+    const thisDate = new Date(yyyy, mm - 1, dd);
+    const dateOnly = stripTime_(thisDate);
+
+    if (dateOnly < startLimit || dateOnly >= endLimit) return;
+
+    const timings = day.timings;
+
+    PRAYERS.forEach(prayerName => {
+      const tString = timings[prayerName];
+      if (!tString) return;
+      createPrayerEvent_(calendar, prayerName, tString, dateOnly);
+    });
+  });
+}
+
+// tString e.g. "05:12 (PST)" or "05:12"
+function parseTime_(tString) {
+  const m = tString.match(/^(\d{1,2}):(\d{2})/);
+  if (!m) throw new Error('Unexpected time format: ' + tString);
+  return {
+    hour: parseInt(m[1], 10),
+    minute: parseInt(m[2], 10)
+  };
+}
+
+function createPrayerEvent_(calendar, prayerName, tString, dateObj) {
+  const { hour, minute } = parseTime_(tString);
+  const start = new Date(
+    dateObj.getFullYear(),
+    dateObj.getMonth(),
+    dateObj.getDate(),
+    hour,
+    minute
+  );
+  const end = new Date(start.getTime() + EVENT_DURATION_MIN * 60 * 1000);
+
+  const event = calendar.createEvent(prayerName, start, end);
+
+  const reminderMinutes = getReminderMinutes_();
+  event.addPopupReminder(reminderMinutes);
+}
